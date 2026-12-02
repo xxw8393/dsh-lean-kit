@@ -9,6 +9,7 @@
 - `session-hygiene` —— 输入 token / 真实请求数达标时提醒交接（附 web 端「切换并继续」）
 - `image-diet` —— 超标的图在请求投影里换成更小的附件引用（长边/像素/字节，带下限兜底）
 - `agents-rules` —— 把 `~/.agents/rules/*.mdc` 注入每个请求
+- `tpm-governor` —— 按 `provider/model` 学习限流额度，只在真被限流后才让请求晚发（默认不干预）
 
 ## 为什么
 
@@ -65,6 +66,7 @@ bash scripts/check-injection.sh   # 期望 preset: lean、rules ✓、折叠标�
 | [docs/session-hygiene.md](docs/session-hygiene.md) | 触发信号、「切换并继续」的客户端行为 |
 | [docs/image-diet.md](docs/image-diet.md) | 图片尺寸/字节自适应规则、缓存、诊断 |
 | [docs/agents-rules.md](docs/agents-rules.md) | rules 注入格式与去重 |
+| [docs/tpm-governor.md](docs/tpm-governor.md) | 限流自适应：学习模式、按路由分桶、与 llm-retry 的分工 |
 
 ## 已知坑
 
@@ -79,6 +81,7 @@ bash scripts/check-injection.sh   # 期望 preset: lean、rules ✓、折叠标�
 node plugins/context-diet/selftest.mjs    # 三个插件各自带离线 selftest，不需要 DSH
 node plugins/session-hygiene/selftest.mjs
 node plugins/image-diet/selftest.mjs
+node plugins/tpm-governor/selftest.mjs
 ```
 
 发布前 bump `package.json` 的 `version`，然后 `npm pack`。

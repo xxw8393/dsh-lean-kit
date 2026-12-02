@@ -86,16 +86,21 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
-                  thresholdRatio: 0.6
-                  retainRatio: 0.15
+                  # 触发点 = floor(min(W × thresholdRatio, W − 输出预留 − headroom))。
+                  # 1M 窗口下 0.6 → 60 万才压：实测单步 prompt 从 15k 一路涨到 594k，
+                  # 一次请求就吃掉 5M/60s 限额的 1/9，整会话重发 430M tokens。
+                  # 改按"窗口比例"而非绝对量，避免在小窗口模型上越界：
+                  #   retainTokens 必须 < thresholdTokens，写死 40000 在 200k 窗口模型上会直接启动失败。
+                  thresholdRatio: 0.1
+                  retainRatio: 0.04
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
-                  thresholdChars: 8192
-                  headChars: 3072
-                  tailChars: 768
+                  thresholdChars: 2048
+                  headChars: 1024
+                  tailChars: 512
 
           # Kept: subagents are the cheap way to keep heavy exploration OUT of
           # this session's context. Removed: tool-subagent-fork / workflow-ptc /
@@ -160,10 +165,10 @@
       name: ./plugins/context-diet/index.mjs
       config:
         enabled: true
-        keepRecent: 15
-        minChars: 500
-        headChars: 200
-        tailChars: 120
+        keepRecent: 6
+        minChars: 200
+        headChars: 100
+        tailChars: 60
         triggerTokens: 20000
         debugFile: "~/.dsh/context-diet.log"
 
@@ -183,3 +188,25 @@
         keepRecent: 0
         cacheFile: "~/.dsh/cache/image-diet.json"
         debugFile: "~/.dsh/image-diet.log"
+
+# ── tpm-governor：把「60 秒累计输入」压在上游限额之下，避免 429 token_rate_limit 整轮失败
+#    实现：./plugins/tpm-governor/；说明：docs/tpm-governor.md
+#    与 llm-retry 的分工：retry 是失败后被动退避（实测间隔中位 2.3s，等于在限流窗口里反复撞墙），
+#    本插件是**发请求前**的主动闸门 —— 预判会超限就先等最早那笔滑出窗口，再放行。
+- insert:
+    - id: tpm-governor
+      name: ./plugins/tpm-governor/index.mjs
+      config:
+        enabled: true
+        # limitTokens 默认 null = 学习模式：不假设任何具体限额，只在真的收到
+        # RATE_LIMIT 后按 provider/model 分桶收敛。不同模型/服务的限流策略本就不同，
+        # 这里写死某个数字只会误导使用者。已知确切额度时再显式填。
+        # limitTokens: null
+        # tolerance：愿意放弃多少保护换取更短的等待。"绝对不超限"不是目标，会话可用才是。
+        tolerance: 0.05
+        growthFactor: 1.1
+        maxWaitMs: 20000          # 单步最多阻塞 20s，超了宁可让重试兜底
+        minWaitMs: 250
+        fallbackTokens: 40000
+        verbose: true
+        debugFile: "~/.dsh/tpm-governor.log"

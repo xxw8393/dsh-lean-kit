@@ -1,0 +1,9 @@
+{
+  "name": "dsh-tpm-governor",
+  "private": true,
+  "type": "module",
+  "description": "DSH host plugin: learn per-route rate limits from real RATE_LIMIT errors, then pace requests only when needed (passive by default)",
+  "exports": {
+    ".": "./index.mjs"
+  }
+}

@@ -35,8 +35,9 @@
     "url": "git+https://github.com/xxw8393/dsh-lean-kit.git"
   },
   "scripts": {
-    "selftest": "node plugins/context-diet/selftest.mjs && node plugins/session-hygiene/selftest.mjs && node plugins/image-diet/selftest.mjs",
-    "verify": "bash verify.sh"
+    "selftest": "node plugins/context-diet/selftest.mjs && node plugins/session-hygiene/selftest.mjs && node plugins/image-diet/selftest.mjs && node plugins/tpm-governor/selftest.mjs && node scripts/audit-compaction.mjs",
+    "verify": "bash verify.sh",
+    "audit": "node scripts/audit-compaction.mjs"
   },
   "homepage": "https://github.com/xxw8393/dsh-lean-kit#readme",
   "bugs": {

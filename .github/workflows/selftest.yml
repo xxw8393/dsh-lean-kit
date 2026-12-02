@@ -20,13 +20,16 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - name: 三个插件的离线 selftest
+      - name: 插件的离线 selftest
         run: |
-          for p in context-diet session-hygiene image-diet; do
+          for p in context-diet session-hygiene image-diet tpm-governor; do
             echo "::group::$p"
             node plugins/$p/selftest.mjs
             echo "::endgroup::"
           done
+
+      - name: 压缩配置跨模型合法性审计
+        run: node scripts/audit-compaction.mjs
 
   lint:
     runs-on: ubuntu-latest
@@ -75,13 +78,16 @@ jobs:
             if (root.dsh?.bundle?.patch !== "./cordis.patch.yml") fail("package.json 缺 dsh.bundle.patch");
             for (const k of ["name", "version", "license", "description"]) if (!root[k]) fail("package.json 缺 " + k);
             if (!fs.existsSync(root.dsh.bundle.patch)) fail("patch 文件不存在");
-            for (const p of ["context-diet", "session-hygiene", "image-diet"]) {
+            for (const p of ["context-diet", "session-hygiene", "image-diet", "tpm-governor"]) {
               const m = JSON.parse(fs.readFileSync(`plugins/${p}/package.json`, "utf8"));
               if (!m.name) fail(`${p}: 缺 name`);
               if (!fs.existsSync(`plugins/${p}/index.mjs`)) fail(`${p}: 缺 index.mjs`);
             }
             const patch = fs.readFileSync("cordis.patch.yml", "utf8");
-            for (const id of ["agents-rules", "session-hygiene", "context-diet", "image-diet"]) {
+            for (const id of ["agents-rules", "session-hygiene", "context-diet", "image-diet", "tpm-governor"]) {
               if (!patch.includes(`id: ${id}`)) fail(`patch 里缺 ${id}`);
+            }
+            for (const m of patch.matchAll(/name: (\.\/plugins\/[^\s]+)/g)) {
+              if (!fs.existsSync(m[1])) fail(`patch 指向的入口不存在: ${m[1]}`);
             }
           '
