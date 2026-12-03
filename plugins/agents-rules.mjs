@@ -11,8 +11,18 @@
  *
  * Behavior:
  *  - Reads every `*.mdc` / `*.md` file in `dir` (default `~/.agents/rules`),
- *    sorted by file name, skipping YAML frontmatter and any file whose
- *    frontmatter says `alwaysApply: false`.
+ *    skipping YAML frontmatter and any file whose frontmatter says
+ *    `alwaysApply: false`.
+ *  - Ordering: frontmatter `priority` DESCENDING, then file name ascending.
+ *    Absent `priority` counts as 0. Higher priority is injected first, which
+ *    means it is the last thing to be dropped when the byte budget runs out —
+ *    a pure alphabetical order silently sacrificed whichever rule happened to
+ *    sort last (e.g. `session-handoff-resume.mdc`).
+ *  - Budget: files are dropped WHOLE, never cut mid-file. Previously a single
+ *    byte-budget cut could leave a rule with only its first line, which is
+ *    worse than omitting it: the model sees a truncated mandate and cannot
+ *    tell it was truncated. Omitted names are listed at the end so the gap is
+ *    visible rather than silent.
  *  - Emits ONE durable user message per session; re-injected only when the
  *    rendered text changes (its identity is the SHA-1 of that text).
  *  - Fails soft: any filesystem or API error degrades to no injection and a
@@ -20,6 +30,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -60,6 +71,17 @@ function alwaysApply(front) {
 	const match = /^[ \t]*alwaysApply[ \t]*:[ \t]*(\S+)[ \t]*$/m.exec(front)
 	if (match === null) return true
 	return !/^(false|no|off|0)$/i.test(match[1])
+}
+
+/**
+ * Read `priority` from frontmatter; absent or unparsable means 0.
+ * Higher runs earlier, so it survives a budget cut longer.
+ */
+function priority(front) {
+	const match = /^[ \t]*priority[ \t]*:[ \t]*(\S+)[ \t]*$/m.exec(front)
+	if (match === null) return 0
+	const value = Number.parseInt(match[1], 10)
+	return Number.isFinite(value) ? value : 0
 }
 
 /** Truncate to a UTF-8 byte budget without splitting a code point. */
@@ -110,6 +132,27 @@ export function apply(ctx, config = {}) {
 	const maxBytes = Number.isFinite(config.maxBytes) && config.maxBytes > 0 ? config.maxBytes : DEFAULT_MAX_BYTES
 	const include = Array.isArray(config.include) && config.include.length > 0 ? config.include : DEFAULT_INCLUDE
 	const header = typeof config.header === 'string' && config.header.length > 0 ? config.header : DEFAULT_HEADER
+	// 缓存探测联动：上游无前缀缓存（cache-sense → unsupported）时，规则每轮重发不划算，自动禁注入。
+	const autoDisable = config.autoDisable !== false
+	const cacheSenseFile = expandPath(
+		typeof config.cacheSenseFile === 'string' && config.cacheSenseFile.length > 0
+			? config.cacheSenseFile : '~/.dsh/cache-sense.json',
+	)
+
+	let cacheSenseCache = null
+	const cacheUnsupported = () => {
+		if (!autoDisable) return false
+		try {
+			const stat = statSync(cacheSenseFile)
+			if (cacheSenseCache === null || cacheSenseCache.mtimeMs !== stat.mtimeMs) {
+				const raw = JSON.parse(readFileSync(cacheSenseFile, 'utf8'))
+				cacheSenseCache = { mtimeMs: stat.mtimeMs, status: raw?.status ?? 'unknown' }
+			}
+			return cacheSenseCache.status === 'unsupported'
+		} catch {
+			return false // 状态文件缺失/读失败 → 维持现状（仍注入）。
+		}
+	}
 
 	let warned = false
 	const warnOnce = (error) => {
@@ -134,8 +177,8 @@ export function apply(ctx, config = {}) {
 			if (error?.code !== 'ENOENT') throw error
 			return { digest: '', text: '' }
 		}
-		const sections = []
-		for (const fileName of names.sort()) {
+		const entries = []
+		for (const fileName of names) {
 			let raw
 			try {
 				raw = await readFile(join(dir, fileName), 'utf8')
@@ -146,13 +189,40 @@ export function apply(ctx, config = {}) {
 			if (!alwaysApply(front)) continue
 			const body_ = body.trim()
 			if (body_.length === 0) continue
-			sections.push(`## ${fileName}\n\n${body_}`)
+			entries.push({ fileName, priority: priority(front), section: `## ${fileName}\n\n${body_}` })
 		}
-		if (sections.length === 0) return { digest: '', text: '' }
-		const body = sections.join('\n\n')
+		if (entries.length === 0) return { digest: '', text: '' }
+
+		// Higher priority first; ties keep the historical alphabetical order.
+		entries.sort((a, b) => b.priority - a.priority || a.fileName.localeCompare(b.fileName))
+
 		const intro = `${header}\nRules directory: ${dir}`
-		const framed = `<system-reminder>\n${intro}\n\n${body}\n</system-reminder>`
-		const text = truncateUtf8(framed.replaceAll('</system-reminder>', '<\\/system-reminder>'), maxBytes)
+		const open = `<system-reminder>\n${intro}\n\n`
+		const close = `\n</system-reminder>`
+		const escape = (value) => value.replaceAll('</system-reminder>', '<\\/system-reminder>')
+
+		// Reserve room for the omission notice so it can never be what overflows.
+		const omitted = []
+		let used = Buffer.byteLength(escape(open), 'utf8') + Buffer.byteLength(escape(close), 'utf8')
+		const kept = []
+		for (const entry of entries) {
+			const cost = Buffer.byteLength(escape(entry.section), 'utf8') + 2
+			if (used + cost > maxBytes) {
+				omitted.push(entry.fileName)
+				continue
+			}
+			used += cost
+			kept.push(entry.section)
+		}
+		if (kept.length === 0) return { digest: '', text: '' }
+
+		let body = kept.join('\n\n')
+		if (omitted.length > 0) {
+			// Say it out loud: a silent gap reads as "no such rule exists".
+			body += `\n\n## [omitted]\n\n${omitted.length} 条规则因超出 ${maxBytes} 字节预算未注入（优先级升序被裁）：\n${omitted.map((name) => `- ${name}`).join('\n')}`
+		}
+		const framed = `${open}${body}${close}`
+		const text = truncateUtf8(escape(framed), maxBytes)
 		return { digest: createHash('sha1').update(text).digest('hex'), text }
 	}
 
@@ -171,6 +241,7 @@ export function apply(ctx, config = {}) {
 		const decision = await next()
 		try {
 			if (decision === undefined || decision.kind === 'reject') return decision
+			if (cacheUnsupported()) return decision
 			const { digest, text } = await current()
 			if (text.length === 0) return decision
 			signal?.throwIfAborted?.()

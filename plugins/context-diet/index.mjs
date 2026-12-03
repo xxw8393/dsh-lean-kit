@@ -75,8 +75,12 @@ export function resolveConfig(config = {}) {
 		const value = resolved[key]
 		if (!Number.isInteger(value) || value < 0) throw new Error(`context-diet: ${key} must be a non-negative integer`)
 	}
-	if (resolved.headChars + resolved.tailChars >= resolved.minChars) {
-		throw new Error('context-diet: headChars + tailChars must be smaller than minChars, or folding would not shrink a result')
+	// The marker itself counts toward the folded size. Ignoring it lets a fold
+	// land at >= minChars, which then gets folded again on every later step
+	// (removed=0 churn). Bound its digits at 8 places so the check is stable.
+	const markerOverhead = points(marker(99_999_999, 99_999_999)).length
+	if (resolved.headChars + resolved.tailChars + markerOverhead >= resolved.minChars) {
+		throw new Error(`context-diet: headChars(${resolved.headChars}) + tailChars(${resolved.tailChars}) + marker(${markerOverhead}) must be smaller than minChars(${resolved.minChars}), or folding would not be idempotent`)
 	}
 	if (typeof resolved.enabled !== 'boolean') throw new Error('context-diet: enabled must be a boolean')
 	if (typeof resolved.debugFile !== 'string') throw new Error('context-diet: debugFile must be a string')

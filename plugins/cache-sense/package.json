@@ -1,0 +1,10 @@
+{
+  "name": "dsh-cache-sense",
+  "private": true,
+  "type": "module",
+  "description": "Host-only DSH plugin: probe upstream prompt-cache support and persist the verdict so system-prefix consumers (agents-rules) can auto-disable per-round re-injection.",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  }
+}

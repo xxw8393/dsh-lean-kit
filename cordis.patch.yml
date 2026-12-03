@@ -20,7 +20,19 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a coding agent powered by the {{model}} model.
+              # 行为契约必须写在 system prompt 层：AGENTS.md §1 的同款要求走的是
+              # user 角色 <system-reminder>，压不过模型默认的解释型行为。
+              prefix: |
+                You are a coding agent powered by the {{model}} model.
+
+                ## Output contract (always applies, overrides default helpfulness verbosity)
+                - 中文回复。结论先行：第一句给出定性结论或直接答案，依据随后一句即止。
+                - 禁止步骤展开、方案枚举、"好的/当然/让我来" 之类开场白、以及复述用户已说的话。
+                - 禁止在结尾总结刚做过的事；用户能看到 diff 与工具输出。
+                - 未获要求不主动编译、不主动 commit。
+                - 任务有现成 skill / rule 时先加载再动手，不要凭印象发挥。
+                - 代码改动只给最小 diff；不写"可选优化""后续可以"这类推销式补充。
+                - 不确定就说不确定，并说明要拿到什么证据才能确定；禁止把猜测写成结论。
 
           # Kept: only injects when AGENTS.md / CLAUDE.md exists. maxBytes bounds it.
           - id: agent-instructions
@@ -48,10 +60,15 @@
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
             config:
-              # LEAN-C: 省流目录只留 skill 名。dsh-tool-skill 最低取值 3
-              # （assertPositiveInteger(..., 3)）；实测 46 条目 4432 B -> ~1.4KB，
-              # 约省 810 tokens/请求。想要回描述：60（精简）或 500（全量）。
-              catalogDescriptionMaxLength: 3
+              # 目录必须带触发描述，否则模型只能按名字猜、skill 不会自动加载。
+              # 曾取 3：catalogDescription() 是 slice(0, maxLength-3) + "..."，
+              # 即 maxLength=3 -> 每条只剩 "- `name`: ..."，61 条全无「何时用」。
+              # 60 为精简档（实测 61 条目录约 4.9KB），但 65% 条目被截断、
+              # 触发词（WHEN）落在 60 字后的有 32 条被整段砍掉——模型只能按
+              # 名字猜，skill 不会自动加载。120 时触发词可见 11→32/61。
+              # 现 62 条 description 已整理短（均值 44 字符、最长 186），仅 10 条
+              # 超 120；200 可全覆盖且代价仅 +~0.3KB 目录（一次性 prefill）。
+              catalogDescriptionMaxLength: 200
 
           - id: planning
             name: cordis:group
@@ -93,6 +110,12 @@
                   #   retainTokens 必须 < thresholdTokens，写死 40000 在 200k 窗口模型上会直接启动失败。
                   thresholdRatio: 0.1
                   retainRatio: 0.04
+                  # 刻意不设 summarizationProvider/summarizationModel：留空时摘要
+                  # 跟随「最近一次路由请求的 target」= 主模型，与主请求同模型同分桶。
+                  # 2026-12 实测本会话 8 次压缩 compaction/summary.usage：prompt 268815、
+                  # cacheRead 222336（命中率 82.7%，71%–94%），说明分桶已对齐。
+                  # 若钉死 flash 而主模型是 pro，跨模型必然不同分桶，这 82.7% 全丢；
+                  # 按 2:1 单价算，缓存折扣 k<0.353 时维持同模型反而更便宜。
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -137,12 +160,30 @@
 # ── agents-rules：把 ~/.agents/rules/*.mdc 作为 system-reminder 注入每个请求（宿主级，覆盖该 profile 的所有 preset）
 #    实现：./plugins/agents-rules.mjs（相对本 patch 所在目录解析）
 - insert:
+# ── cache-sense：探测上游模型是否支持前缀缓存（被动读 assistant/message.usage.cacheReadTokens，
+#    命中 >0 即锁 supported；连续 N 次「有实质输入但无命中」判 unsupported），结论持久化到
+#    ~/.dsh/cache-sense.json。agents-rules 据此在「无前缀缓存」时自动禁注入（省每轮重发）。
+#    实现：./plugins/cache-sense/；说明：docs/cache-sense.md
+    - id: cache-sense
+      name: ./plugins/cache-sense/index.mjs
+      config:
+        stateFile: "~/.dsh/cache-sense.json"
+        samplesToDecide: 3
+        minInputTokens: 512
+
     - id: agents-rules
       name: ./plugins/agents-rules.mjs
       config:
         dir: "~/.agents/rules"
-        maxBytes: 12288
+        # 插件按文件名字母序拼接（names.sort()）后 truncateUtf8 砍尾，
+        # 所以排最后（s*）的规则永远先被牺牲。12288 时 13 条 alwaysApply 共
+        # 14369B：ohd-ui-action-validity 只剩 70B、session-handoff-resume 全丢。
+        # 16384 可全覆盖（实测 13 条 = 14357B）；20480 给新增规则留约 6KB 余量，
+        # 避免新加的规则因字母序靠后被静默挤掉。
+        maxBytes: 20480
         header: "用户全局规则（始终生效）；项目 AGENTS.md 与更具体的指令优先。"
+        # 无前缀缓存（cache-sense → unsupported）时自动跳过注入；显式 false 可强制始终注入。
+        autoDisable: true
 
 # ── session-hygiene：用会话日志的确定性信号（最近一次请求总输入 tokens / 是否压缩 / 真实人类请求数 / 跨天）
 #    达阈值时注入一次「该不该交接会话」的自检提醒；由 agent/pre-step 增量扫描驱动，**不用定时任务**。
@@ -166,7 +207,7 @@
       config:
         enabled: true
         keepRecent: 6
-        minChars: 200
+        minChars: 300
         headChars: 100
         tailChars: 60
         triggerTokens: 20000
