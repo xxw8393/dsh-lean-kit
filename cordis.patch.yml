@@ -20,7 +20,19 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a coding agent powered by the {{model}} model.
+              # 行为契约必须写在 system prompt 层：AGENTS.md §1 的同款要求走的是
+              # user 角色 <system-reminder>，压不过模型默认的解释型行为。
+              prefix: |
+                You are a coding agent powered by the {{model}} model.
+
+                ## Output contract (always applies, overrides default helpfulness verbosity)
+                - 中文回复。结论先行：第一句给出定性结论或直接答案，依据随后一句即止。
+                - 禁止步骤展开、方案枚举、"好的/当然/让我来" 之类开场白、以及复述用户已说的话。
+                - 禁止在结尾总结刚做过的事；用户能看到 diff 与工具输出。
+                - 未获要求不主动编译、不主动 commit。
+                - 任务有现成 skill / rule 时先加载再动手，不要凭印象发挥。
+                - 代码改动只给最小 diff；不写"可选优化""后续可以"这类推销式补充。
+                - 不确定就说不确定，并说明要拿到什么证据才能确定；禁止把猜测写成结论。
 
           # Kept: only injects when AGENTS.md / CLAUDE.md exists. maxBytes bounds it.
           - id: agent-instructions
@@ -48,10 +60,14 @@
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
             config:
-              # LEAN-C: 省流目录只留 skill 名。dsh-tool-skill 最低取值 3
-              # （assertPositiveInteger(..., 3)）；实测 46 条目 4432 B -> ~1.4KB，
-              # 约省 810 tokens/请求。想要回描述：60（精简）或 500（全量）。
-              catalogDescriptionMaxLength: 3
+              # 目录必须带触发描述，否则模型只能按名字猜、skill 不会自动加载。
+              # 曾取 3：catalogDescription() 是 slice(0, maxLength-3) + "..."，
+              # 即 maxLength=3 -> 每条只剩 "- `name`: ..."，61 条全无「何时用」。
+              # 60 为精简档（实测 61 条目录约 4.9KB），但 65% 条目被截断、
+              # 触发词（WHEN）落在 60 字后的有 32 条被整段砍掉——模型只能按
+              # 名字猜，skill 不会自动加载。120 时触发词可见 11→32/61，
+              # 目录约 6.9KB。500 为 DSH 默认（约 8.7KB，可见率 35/61）。
+              catalogDescriptionMaxLength: 120
 
           - id: planning
             name: cordis:group
@@ -141,7 +157,12 @@
       name: ./plugins/agents-rules.mjs
       config:
         dir: "~/.agents/rules"
-        maxBytes: 12288
+        # 插件按文件名字母序拼接（names.sort()）后 truncateUtf8 砍尾，
+        # 所以排最后（s*）的规则永远先被牺牲。12288 时 13 条 alwaysApply 共
+        # 14369B：ohd-ui-action-validity 只剩 70B、session-handoff-resume 全丢。
+        # 16384 可全覆盖（实测 13 条 = 14357B）；20480 给新增规则留约 6KB 余量，
+        # 避免新加的规则因字母序靠后被静默挤掉。
+        maxBytes: 20480
         header: "用户全局规则（始终生效）；项目 AGENTS.md 与更具体的指令优先。"
 
 # ── session-hygiene：用会话日志的确定性信号（最近一次请求总输入 tokens / 是否压缩 / 真实人类请求数 / 跨天）
